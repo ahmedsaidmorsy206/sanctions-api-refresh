@@ -1,0 +1,193 @@
+name: Refresh sanctions index
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Write scripts and run refresh
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+        run: |
+          cat > build_index.py <<'PYEOF1'
+          #!/usr/bin/env python3
+          """Build KV shards for the sanctions index from the 3 official XML lists."""
+          import xml.etree.ElementTree as ET
+          import re, json, unicodedata, os, sys
+
+          DATA = os.path.join(os.path.dirname(__file__), 'data')
+          OUT = os.path.join(os.path.dirname(__file__), 'shards')
+          os.makedirs(OUT, exist_ok=True)
+
+          def norm(s):
+              s = unicodedata.normalize('NFKD', s or '')
+              s = ''.join(c for c in s if not unicodedata.combining(c))
+              return re.sub(r'[^a-z0-9 ]', ' ', s.lower()).strip()
+
+          def toks(s):
+              return [t for t in norm(s).split(' ') if len(t) > 1]
+
+          def soundex(s):
+              s = s.upper()
+              if not s or not s[0].isalpha(): return ''
+              codes = {'B':'1','F':'1','P':'1','V':'1','C':'2','G':'2','J':'2','K':'2','Q':'2','S':'2','X':'2','Z':'2','D':'3','T':'3','L':'4','M':'5','N':'5','R':'6'}
+              out = s[0]; prev = codes.get(s[0], '')
+              for c in s[1:]:
+                  code = codes.get(c, '')
+                  if code and code != prev: out += code
+                  if c not in 'HW': prev = code
+              return (out + '000')[:4]
+
+          entities = []  # {n, t, s, a, p}
+          def add(name, typ, aliases, programs, source):
+              name = (name or '').strip()
+              if not name: return
+              entities.append({'n': name, 't': typ, 's': source, 'a': [a.strip() for a in aliases if a and a.strip()][:8], 'p': programs[:4]})
+
+          meta = {}
+
+          # OFAC SDN
+          ns_o = {'o':'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/XML'}
+          root = ET.parse(os.path.join(DATA,'sdn.xml')).getroot()
+          meta['OFAC'] = root.findtext('o:publshInformation/o:Publish_Date', '', ns_o)
+          for e in root.findall('.//o:sdnEntry', ns_o):
+              first = e.findtext('o:firstName', '', ns_o) or ''
+              last = e.findtext('o:lastName', '', ns_o) or ''
+              typ = e.findtext('o:sdnType', 'Entity', ns_o) or 'Entity'
+              if typ not in ('Individual','Entity','Vessel','Aircraft'): typ = 'Entity'
+              aliases = [a.findtext('o:akaName','',ns_o) for a in e.findall('.//o:aka', ns_o)]
+              programs = [p.text for p in e.findall('.//o:program', ns_o) if p.text]
+              add((first + ' ' + last).strip(), typ, aliases, programs, 'OFAC SDN (US Treasury)')
+
+          # UN Consolidated
+          root2 = ET.parse(os.path.join(DATA,'un_consolidated.xml')).getroot()
+          meta['UN'] = root2.get('dateGenerated','')[:10]
+          for ind in root2.findall('.//INDIVIDUAL'):
+              name = ' '.join(filter(None,[ind.findtext('FIRST_NAME',''), ind.findtext('SECOND_NAME',''), ind.findtext('THIRD_NAME',''), ind.findtext('FOURTH_NAME','')]))
+              aliases = [a.findtext('ALIAS_NAME','') for a in ind.findall('.//ALIAS') if a.findtext('ALIAS_NAME')]
+              add(name, 'Individual', aliases, ['UNSC'], 'UN Security Council Consolidated List')
+          for ent in root2.findall('.//ENTITY'):
+              name = ent.findtext('FIRST_NAME','')
+              aliases = [a.findtext('ALIAS_NAME','') for a in ent.findall('.//ALIAS') if a.findtext('ALIAS_NAME')]
+              add(name, 'Entity', aliases, ['UNSC'], 'UN Security Council Consolidated List')
+
+          # EU FSF
+          ns_e = {'e':'http://eu.europa.ec/fpi/fsd/export'}
+          root3 = ET.parse(os.path.join(DATA,'eu_fsf.xml')).getroot()
+          meta['EU'] = root3.get('generationDate','')[:10]
+          EUTYPE = {'person':'Individual','enterprise':'Entity'}
+          for se in root3.findall('.//e:sanctionEntity', ns_e):
+              st = se.find('e:subjectType', ns_e)
+              typ = EUTYPE.get(st.get('code') if st is not None else '', 'Entity')
+              names = [na.get('wholeName') for na in se.findall('.//e:nameAlias', ns_e) if na.get('wholeName')]
+              regs = [r.get('regulationSummary') or '' for r in se.findall('.//e:regulation', ns_e)]
+              if names:
+                  add(names[0], typ, names[1:], regs[:1] or ['EU FSF'], 'EU Consolidated Financial Sanctions List')
+
+          # Deduplicate identical (norm name, source)
+          seen = set(); uniq = []
+          for e in entities:
+              k = (norm(e['n']), e['s'])
+              if k in seen: continue
+              seen.add(k); uniq.append(e)
+          entities = uniq
+          for i, e in enumerate(entities): e['i'] = i
+
+          # Inverted index: token -> [ids]; soundex keys prefixed
+          inv = {}
+          for e in entities:
+              keys = set()
+              for nm in [e['n']] + e['a']:
+                  for t in toks(nm):
+                      keys.add('w:' + t)
+                      sx = soundex(t)
+                      if sx: keys.add('x:' + sx)
+              for k in keys:
+                  inv.setdefault(k, []).append(e['i'])
+
+          # Shard inverted index by first character of the token (after w:/x: prefix)
+          tok_shards = {}
+          for k, ids in inv.items():
+              first = k[2] if len(k) > 2 else 'z'
+              shard_key = 'tok:' + (first.lower() if first.isalnum() else 'z')
+              tok_shards.setdefault(shard_key, {})[k] = ids
+
+          # Entity shards of 800
+          ent_shards = {}
+          CH = 800
+          for i in range(0, len(entities), CH):
+              ent_shards['ent:%03d' % (i // CH)] = entities[i:i+CH]
+
+          manifest = {'updated': meta, 'entityCount': len(entities), 'tokenCount': len(inv),
+                      'shards': len(tok_shards) + len(ent_shards) + 1}
+          with open(os.path.join(OUT, 'meta'), 'w') as f:
+              json.dump({'meta': manifest}, f)
+          for k, v in tok_shards.items():
+              with open(os.path.join(OUT, k.replace(':','_')), 'w') as f: json.dump(v, f, separators=(',',':'))
+          for k, v in ent_shards.items():
+              with open(os.path.join(OUT, k.replace(':','_')), 'w') as f: json.dump(v, f, separators=(',',':'))
+
+          total = sum(os.path.getsize(os.path.join(OUT,f)) for f in os.listdir(OUT))
+          print(json.dumps({**manifest, 'files': len(os.listdir(OUT)), 'bytes': total}))
+          big = sorted(((os.path.getsize(os.path.join(OUT,f)), f) for f in os.listdir(OUT)), reverse=True)[:3]
+          print('largest shards:', big)
+
+          PYEOF1
+          cat > refresh.py <<'PYEOF2'
+          #!/usr/bin/env python3
+          """Daily refresh: download the 3 official sanctions lists, rebuild the KV
+          index shards (build_index.py), and bulk-write them to the Cloudflare KV
+          namespace the Worker reads at request time."""
+          import os, sys, json, runpy, urllib.request
+
+          HERE = os.path.dirname(os.path.abspath(__file__))
+          DATA = os.path.join(HERE, 'data')
+          os.makedirs(DATA, exist_ok=True)
+
+          URLS = {
+              'sdn.xml': 'https://sanctionslistservice.ofac.treas.gov/api/download/sdn.xml',
+              'un_consolidated.xml': 'https://scsanctions.un.org/resources/xml/en/consolidated.xml',
+              'eu_fsf.xml': 'https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList/content?token=dG9rZW4tMjAxNw',
+          }
+
+          for name, url in URLS.items():
+              req = urllib.request.Request(url, headers={'User-Agent': 'sanctions-refresh/1.0'})
+              with urllib.request.urlopen(req, timeout=300) as r, open(os.path.join(DATA, name), 'wb') as f:
+                  f.write(r.read())
+              print('downloaded', name, os.path.getsize(os.path.join(DATA, name)), 'bytes')
+
+          # Rebuild shards into ./shards using the same builder the initial index used
+          runpy.run_path(os.path.join(HERE, 'build_index.py'), run_name='__main__')
+
+          ACCOUNT = os.environ['CF_ACCOUNT_ID']
+          NS = os.environ['CF_KV_NAMESPACE_ID']
+          TOKEN = os.environ['CF_API_TOKEN']
+
+          OUT = os.path.join(HERE, 'shards')
+          pairs = []
+          for fn in os.listdir(OUT):
+              key = 'meta' if fn == 'meta' else fn.replace('_', ':', 1)
+              with open(os.path.join(OUT, fn), 'r') as f:
+                  pairs.append({'key': key, 'value': f.read()})
+
+          api = 'https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s/bulk' % (ACCOUNT, NS)
+          req = urllib.request.Request(api, data=json.dumps(pairs).encode(), method='PUT',
+              headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+          with urllib.request.urlopen(req, timeout=300) as r:
+              body = json.load(r)
+          print('bulk write success:', body.get('success'), 'keys:', len(pairs))
+          if not body.get('success'):
+              print(json.dumps(body.get('errors')))
+              sys.exit(1)
+
+          PYEOF2
+          python refresh.py
